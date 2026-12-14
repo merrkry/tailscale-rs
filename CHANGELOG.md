@@ -11,7 +11,8 @@ Put changes for the upcoming release here!
   but we're nonetheless able to read the file, a warning is emitted which will become a hard error
   in a future release.
 - **Breaking** (Rust API): `Device` can now be cloned. The semantics and return type of `Device::shutdown`
-  have changed, and a `force_shutdown` method has been added.
+  have changed, and a `force_shutdown` method has been added. The `ssh` module now uses `Device` rather than
+  `Arc<Device>`.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 
