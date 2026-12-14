@@ -10,6 +10,8 @@ Put changes for the upcoming release here!
   comparable ACL on Windows. Existing files' permissions will be changed on access; if this fails
   but we're nonetheless able to read the file, a warning is emitted which will become a hard error
   in a future release.
+- **Breaking** (Rust API): `Device` can now be cloned. The semantics and return type of `Device::shutdown`
+  have changed, and a `force_shutdown` method has been added.
 
 ## [0.7.1](https://github.com/tailscale/tailscale-rs/releases/tag/v0.7.1) - 2026-11-06
 
