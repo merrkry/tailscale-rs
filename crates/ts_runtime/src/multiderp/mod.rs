@@ -59,7 +59,7 @@ impl kameo::Actor for Multiderp {
         _: WeakActorRef<Self>,
         _: ActorStopReason,
     ) -> Result<(), Self::Error> {
-        self.env.publish(DerpTransportMap::default()).await?;
+        let _ = self.env.publish(DerpTransportMap::default()).await;
 
         Ok(())
     }

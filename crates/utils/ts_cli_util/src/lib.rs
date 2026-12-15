@@ -68,6 +68,7 @@ impl CommonArgs {
         let config: tailscale::Config = self.config().await?;
 
         let conn = ts_control::connect(
+            &ts_http_util::dial::System,
             &config.control_server_url,
             &config.key_state.machine_key.import(),
         )
@@ -153,7 +154,12 @@ pub async fn set_closest_derp(
 
     let map = netmap_stream.next().await.ok_or("could not get derp map")?;
 
-    let regions = ts_netcheck::measure_derp_map(&map, &Default::default()).await;
+    let regions = ts_netcheck::measure_derp_map(
+        Arc::new(ts_http_util::dial::System),
+        &map,
+        &Default::default(),
+    )
+    .await;
 
     let Some(RegionResult { id, .. }) = regions.first() else {
         return Err("no derp regions found".into());

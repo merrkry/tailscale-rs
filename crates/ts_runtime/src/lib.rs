@@ -1,15 +1,20 @@
 #![doc = include_str!("../README.md")]
 
+#[cfg(feature = "smoltcp")]
 extern crate ts_netstack_smoltcp as netstack;
 
 use std::sync::Arc;
 
 use kameo::message::Context;
+use network::{Netstack, Network};
+#[cfg(feature = "smoltcp")]
 use tokio::sync::Mutex;
 
+#[cfg(feature = "smoltcp")]
+use crate::netstack_actor::NetstackActor;
 use crate::{
     control_runner::ControlRunner, dataplane::DataplaneActor, env::RegForwarded,
-    multiderp::Multiderp, netstack_actor::NetstackActor, peer_tracker::PeerTracker,
+    multiderp::Multiderp, peer_tracker::PeerTracker,
 };
 
 /// Control runner.
@@ -23,7 +28,9 @@ mod error;
 mod kv;
 mod multiderp;
 mod netmon;
+#[cfg(feature = "smoltcp")]
 mod netstack_actor;
+pub mod network;
 mod packetfilter;
 mod path_discoverer;
 pub mod peer_tracker;
@@ -58,10 +65,13 @@ pub struct Config {
 
 impl kameo::Actor for Runtime {
     type Error = Error;
-    type Args = Config;
+    type Args = (Config, Network, Netstack);
 
-    async fn on_start(config: Config, slf: ActorRef<Self>) -> Result<Self, Self::Error> {
-        let env = Env::new(config.keys);
+    async fn on_start(
+        (config, network, stack): Self::Args,
+        slf: ActorRef<Self>,
+    ) -> Result<Self, Self::Error> {
+        let env = Env::new(config.keys, network);
 
         env.bus.link(&slf).await;
         env.scheduler.link(&slf).await;
@@ -79,10 +89,11 @@ impl kameo::Actor for Runtime {
 
         DataplaneActor::supervise(&slf, env.clone()).spawn().await;
 
-        let (netstack_id, netstack_up, netstack_down) = env
+        let transport = env
             .ask::<DataplaneActor, _>(None, dataplane::NewOverlayTransport, true)
             .await?;
 
+        let netstack_id = transport.0;
         disco::Disco::supervise(&slf, env.clone()).spawn().await;
 
         Multiderp::supervise(&slf, env.clone()).spawn().await;
@@ -104,7 +115,9 @@ impl kameo::Actor for Runtime {
             .spawn()
             .await;
 
-        if let Some(mon) = ts_netmon::platform_mon() {
+        if env.network.advertise_local
+            && let Some(mon) = ts_netmon::platform_mon()
+        {
             netmon::NetmonActor::supervise(&slf, (env.clone(), Arc::new(mon)))
                 .spawn()
                 .await;
@@ -112,32 +125,51 @@ impl kameo::Actor for Runtime {
 
         PeerTracker::supervise(&slf, env.clone()).spawn().await;
 
-        NetstackActor::supervise(
-            &slf,
-            (
-                env.clone(),
-                netstack::netcore::Config {
-                    tcp_buffer_size: 64 * 1024,
-                    command_channel_capacity: Some(128),
-                    ..Default::default()
-                },
-                netstack_id,
-                netstack_up,
-                Arc::new(Mutex::new(netstack_down)),
-            ),
-        )
-        .spawn()
-        .await;
+        let observer = match stack {
+            #[cfg(feature = "smoltcp")]
+            Netstack::Smoltcp => {
+                NetstackActor::supervise(
+                    &slf,
+                    (
+                        env.clone(),
+                        netstack::netcore::Config {
+                            tcp_buffer_size: 64 * 1024,
+                            command_channel_capacity: Some(128),
+                            ..Default::default()
+                        },
+                        netstack_id,
+                        transport.1,
+                        Arc::new(Mutex::new(transport.2)),
+                    ),
+                )
+                .spawn()
+                .await;
+
+                env.wait::<NetstackActor>(None).await?;
+                None
+            }
+            Netstack::External {
+                transport: tx,
+                observer,
+            } => {
+                if tx.send(transport.into()).is_err() {
+                    slf.kill();
+                }
+                Some(observer)
+            }
+        };
 
         control_runner::DialerActor::supervise(&slf, env.clone())
             .spawn()
             .await;
 
+        let wait_for_control = observer.is_none();
         ControlRunner::supervise(
             &slf,
             control_runner::Params {
                 config: config.control_config,
                 auth_key: config.auth_key,
+                observer,
                 env: env.clone(),
             },
         )
@@ -145,8 +177,11 @@ impl kameo::Actor for Runtime {
         .await;
 
         // Actors we forward messages for:
-        env.wait::<ControlRunner>(None).await?;
-        env.wait::<NetstackActor>(None).await?;
+        // External stacks receive assignments asynchronously. Keep shutdown
+        // possible even when the initial control connection is still pending.
+        if wait_for_control {
+            env.wait::<ControlRunner>(None).await?;
+        }
         env.wait::<PeerTracker>(None).await?;
 
         Ok(Self { env })
@@ -173,6 +208,7 @@ macro_rules! forward {
     };
 }
 
+#[cfg(feature = "smoltcp")]
 forward!(NetstackActor, netstack_actor::GetChannel);
 forward!(
     ControlRunner,

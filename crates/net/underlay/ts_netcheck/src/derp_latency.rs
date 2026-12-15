@@ -47,7 +47,7 @@ pub struct RegionResult {
     /// The latency map key (in the format to be submitted to control).
     pub latency_map_key: String,
     /// The remote peer we successfully ran the measurement against.
-    pub connected_remote: SocketAddr,
+    pub connected_remote: Option<SocketAddr>,
 }
 
 /// The key for a region's IPv4 latency in the latency map, submitted to control.
@@ -58,7 +58,11 @@ pub fn latency_map_key(id: RegionId) -> String {
 /// Measure all regions in the supplied [`DerpMap`] and return a binary heap sorted by
 /// mean per-region sample time.
 #[tracing::instrument(skip_all)]
-pub async fn measure_derp_map(map: &DerpMap, config: &Config) -> Vec<RegionResult> {
+pub async fn measure_derp_map(
+    network: std::sync::Arc<dyn ts_http_util::dial::Dialer>,
+    map: &DerpMap,
+    config: &Config,
+) -> Vec<RegionResult> {
     let mut joinset = tokio::task::JoinSet::new();
 
     for (&id, region) in map {
@@ -67,13 +71,14 @@ pub async fn measure_derp_map(map: &DerpMap, config: &Config) -> Vec<RegionResul
             continue;
         }
 
+        let network = network.clone();
         let servers = region.servers.clone();
         let latency_map_key = latency_map_key(id);
 
         let config = config.https;
 
         joinset.spawn(async move {
-            let sample_info = crate::measure_https_latency(&servers, config)
+            let sample_info = crate::measure_https_latency(&*network, &servers, config)
                 .await
                 .map(|(dur, _info, addr)| (dur, addr));
 
@@ -107,7 +112,8 @@ pub async fn measure_derp_map(map: &DerpMap, config: &Config) -> Vec<RegionResul
 
     let mut timeout = core::pin::pin![tokio::time::sleep(config.min_timeout)];
 
-    while !(out.len() >= config.complete_threshold && timeout.is_elapsed()) {
+    let mut elapsed = false;
+    while !elapsed || out.len() < config.complete_threshold {
         tokio::select! {
             ret = joinset.join_next() => {
                 let Some(ret) = ret else {
@@ -116,7 +122,7 @@ pub async fn measure_derp_map(map: &DerpMap, config: &Config) -> Vec<RegionResul
 
                 process_joinset_result(&mut out, ret);
             },
-            _ = &mut timeout => {},
+            _ = &mut timeout, if !elapsed => elapsed = true,
         }
     }
 
@@ -142,7 +148,12 @@ mod test {
         }
 
         let map = load_derp_map().await;
-        let result = measure_derp_map(&map, &Default::default()).await;
+        let result = measure_derp_map(
+            std::sync::Arc::new(ts_http_util::dial::System),
+            &map,
+            &Default::default(),
+        )
+        .await;
 
         tracing::info!("measured latencies:\n{result:#?}");
     }

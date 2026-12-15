@@ -16,7 +16,7 @@ async fn main() -> ts_cli_util::Result<()> {
 
     let keypair = NodeKeyPair::random();
 
-    let client = ts_derp::Client::connect(region, &keypair).await?;
+    let client = ts_derp::Client::connect(&ts_http_util::dial::System, region, &keypair).await?;
     tracing::info!("derp handshake done");
 
     let client = Arc::new(client);

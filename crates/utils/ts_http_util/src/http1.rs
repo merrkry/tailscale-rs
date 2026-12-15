@@ -100,24 +100,30 @@ where
 }
 
 /// Establish an HTTP/1.1 connection to the server at the given `url` over plaintext TCP.
-pub async fn connect_tcp<B>(url: &url::Url) -> Result<Http1<B>, Error>
+pub async fn connect_tcp<B>(
+    network: &dyn crate::dial::Dialer,
+    url: &url::Url,
+) -> Result<Http1<B>, Error>
 where
     B: Body + Send + 'static,
     B::Data: Send,
     B::Error: core::error::Error + Send + Sync + 'static,
 {
-    let conn = crate::dial_tcp(url).await?;
+    let conn = crate::dial_tcp(network, url).await?;
     connect(conn).await
 }
 
 /// Establish an HTTP/1.1 connection to the server at the given `url` over encrypted TLS.
-pub async fn connect_tls<B>(url: &url::Url) -> Result<Http1<B>, Error>
+pub async fn connect_tls<B>(
+    network: &dyn crate::dial::Dialer,
+    url: &url::Url,
+) -> Result<Http1<B>, Error>
 where
     B: Body + Send + 'static,
     B::Data: Send,
     B::Error: core::error::Error + Send + Sync + 'static,
 {
-    let conn = crate::dial_tls(url, [b"http/1.1".to_vec()]).await?;
+    let conn = crate::dial_tls(network, url, [b"http/1.1".to_vec()]).await?;
     connect(conn).await
 }
 

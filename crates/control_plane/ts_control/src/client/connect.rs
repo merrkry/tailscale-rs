@@ -4,7 +4,9 @@ use core::{fmt, str::FromStr};
 use bytes::Bytes;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
 use ts_capabilityversion::CapabilityVersion;
-use ts_http_util::{BytesBody, ClientExt, EmptyBody, HeaderName, HeaderValue, Http2, ResponseExt};
+use ts_http_util::{
+    BytesBody, ClientExt, EmptyBody, HeaderName, HeaderValue, Http2, ResponseExt, dial::Dialer,
+};
 use ts_keys::{MachineKeyPair, MachinePublicKey};
 use url::Url;
 use zerocopy::network_endian::U32;
@@ -155,16 +157,17 @@ impl fmt::Display for ControlPublicKeys {
 
 /// Establish a connection to the control server.
 ///
-/// Does not make use of use [`ControlDialer`][crate::ControlDialer] and so should not be used for
+/// Does not make use of [`ControlDialer`][crate::ControlDialer] and so should not be used for
 /// long-duration connections that may need to reconnect (e.g. listening for netmap changes).
 #[tracing::instrument(skip_all, fields(%control_url), err)]
 pub async fn connect(
+    network: &dyn Dialer,
     control_url: &Url,
     machine_keys: &MachineKeyPair,
 ) -> Result<Http2<BytesBody>, ConnectionError> {
-    let h1_client = connect_h1(control_url).await?;
+    let h1_client = connect_h1(network, control_url).await?;
 
-    let control_public_key = fetch_control_key(control_url).await?;
+    let control_public_key = fetch_control_key(network, control_url).await?;
 
     let (handshake, init_msg) = ts_control_noise::Handshake::initialize(
         &CONTROL_PROTOCOL_VERSION,
@@ -187,11 +190,14 @@ pub async fn connect(
 
 /// Connect an HTTP/1.1 client to the control server, using TLS for https://
 /// URLs and plain TCP for http:// URLs.
-async fn connect_h1(url: &Url) -> Result<ts_http_util::Http1<EmptyBody>, ConnectionError> {
+async fn connect_h1(
+    network: &dyn Dialer,
+    url: &Url,
+) -> Result<ts_http_util::Http1<EmptyBody>, ConnectionError> {
     if url.scheme() == "http" {
-        Ok(ts_http_util::http1::connect_tcp(url).await?)
+        Ok(ts_http_util::http1::connect_tcp(network, url).await?)
     } else {
-        Ok(ts_http_util::http1::connect_tls(url).await?)
+        Ok(ts_http_util::http1::connect_tls(network, url).await?)
     }
 }
 
@@ -203,7 +209,10 @@ async fn connect_h1(url: &Url) -> Result<ts_http_util::Http1<EmptyBody>, Connect
 /// security: if the control server key is MITMed, it's game over. `insecure-keyfetch` is provided
 /// ONLY for integration testing, where it's not practical to issue valid certs.
 #[tracing::instrument(skip_all, fields(%control_url), ret, err, level = "trace")]
-pub async fn fetch_control_key(control_url: &Url) -> Result<MachinePublicKey, ConnectionError> {
+pub async fn fetch_control_key(
+    network: &dyn Dialer,
+    control_url: &Url,
+) -> Result<MachinePublicKey, ConnectionError> {
     let mut key_url = control_url.join("/key")?;
 
     #[cfg(not(feature = "insecure-keyfetch"))]
@@ -217,7 +226,7 @@ pub async fn fetch_control_key(control_url: &Url) -> Result<MachinePublicKey, Co
         .query_pairs_mut()
         .extend_pairs([("v", CapabilityVersion::CURRENT.to_string())]);
 
-    let client = connect_h1(&key_url).await?;
+    let client = connect_h1(network, &key_url).await?;
     let response = client.get(&key_url, None).await?;
     if !response.status().is_success() {
         let status = response.status();

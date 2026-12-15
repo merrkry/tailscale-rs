@@ -44,7 +44,12 @@ async fn main() -> ts_cli_util::Result<()> {
         .or(args.peer);
 
     tracing::info!(?region_id, "starting derp transport");
-    let derp = ts_derp::Client::connect(&derp_servers, &config.key_state.node_key.import()).await?;
+    let derp = ts_derp::Client::connect(
+        &ts_http_util::dial::System,
+        &derp_servers,
+        &config.key_state.node_key.import(),
+    )
+    .await?;
     let derp = Arc::new(derp);
 
     if let Some(peer) = peer {

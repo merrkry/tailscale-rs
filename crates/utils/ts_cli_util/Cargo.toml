@@ -17,6 +17,7 @@ tailscale.workspace = true
 ts_control.workspace = true
 ts_netcheck.workspace = true
 ts_derp.workspace = true
+ts_http_util.workspace = true
 ts_keys.workspace = true
 
 # Unconditionally required dependencies.

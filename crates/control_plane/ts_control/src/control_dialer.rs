@@ -1,14 +1,14 @@
 use core::fmt::{Debug, Formatter};
 use std::time::Instant;
 
-use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    net::TcpStream,
-};
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio_util::future::FutureExt;
 use ts_bitset::BitsetDyn;
 use ts_capabilityversion::CapabilityVersion;
-use ts_http_util::{BytesBody, Http2};
+use ts_http_util::{
+    BytesBody, Http2,
+    dial::{self, Connection, Dialer},
+};
 use url::Url;
 
 use crate::{DialCandidate, DialMode, DialPlan, Error, InternalErrorKind, Operation};
@@ -46,9 +46,10 @@ pub trait TcpDialer {
     /// [`ControlDialer::next_dialer`] will use the next available candidate.
     fn dial(
         self,
+        network: &dyn Dialer,
         host: &str,
         port: u16,
-    ) -> impl Future<Output = tokio::io::Result<TcpStream>> + Send;
+    ) -> impl Future<Output = tokio::io::Result<Connection>> + Send;
 }
 
 enum ControlTcpDialer<'a> {
@@ -78,9 +79,16 @@ impl Debug for ControlTcpDialer<'_> {
 }
 
 impl TcpDialer for ControlTcpDialer<'_> {
-    async fn dial(self, host: &str, port: u16) -> tokio::io::Result<TcpStream> {
+    async fn dial(
+        self,
+        network: &dyn Dialer,
+        host: &str,
+        port: u16,
+    ) -> tokio::io::Result<Connection> {
         match self {
-            ControlTcpDialer::UseDns => TcpStream::connect(format!("{host}:{port}")).await,
+            ControlTcpDialer::UseDns => dial::connect(network, host, port, None)
+                .await
+                .map(|(io, _)| io),
             ControlTcpDialer::Planned {
                 candidate,
                 attempted: used,
@@ -90,7 +98,8 @@ impl TcpDialer for ControlTcpDialer<'_> {
 
                 match candidate.mode {
                     DialMode::Ip(ip) => {
-                        TcpStream::connect((ip, port))
+                        network
+                            .dial((ip, port).into())
                             .timeout(candidate.timeout)
                             .await?
                     }
@@ -130,7 +139,7 @@ impl ControlDialer {
 
     /// Get the next dialer candidate from the dial plan.
     ///
-    /// If all dialers have already been tried, falls back to system DNS.
+    /// If all dialers have already been tried, falls back to hostname resolution.
     ///
     /// NB: the returned [`TcpDialer`] does not mark its corresponding candidate as having
     /// been attempted until [`TcpDialer::dial`] is called -- it is fine semantically to
@@ -167,7 +176,7 @@ impl ControlDialer {
                     Some((_prio, i, elem)) => (i, elem),
                     None => {
                         tracing::warn!(
-                            "no dialer candidates available: falling back to system dns"
+                            "no dialer candidates available: falling back to hostname resolution"
                         );
                         return ControlTcpDialer::UseDns;
                     }
@@ -187,6 +196,7 @@ impl ControlDialer {
     #[tracing::instrument(skip_all, fields(control_url = %url))]
     pub async fn full_connect_next(
         &mut self,
+        network: &dyn Dialer,
         url: &Url,
         machine_keys: &ts_keys::MachineKeyPair,
     ) -> Result<Http2<BytesBody>, Error> {
@@ -198,19 +208,12 @@ impl ControlDialer {
             .port_or_known_default()
             .ok_or_else(|| Error::InvalidUrl(url.clone()))?;
 
-        let conn = next.dial(host, port).await.map_err(|e| {
+        let conn = next.dial(network, host, port).await.map_err(|e| {
             tracing::error!(error = %e, %url, %host, port, "dialing tcp");
             Error::Internal(InternalErrorKind::Io, Operation::ConnectToControlServer)
         })?;
 
-        tracing::debug!(
-            remote_endpoint = ?conn.peer_addr(),
-            "tcp connection to control"
-        );
-
-        let client = complete_connection(url, machine_keys, conn).await?;
-
-        Ok(client)
+        complete_connection(network, url, machine_keys, conn).await
     }
 }
 
@@ -220,6 +223,7 @@ impl ControlDialer {
 /// `url`'s scheme is `https`. Then upgrades the connection over ts2021 and establishes an
 /// inner http2 connection.
 pub async fn complete_connection<Io>(
+    network: &dyn Dialer,
     url: &Url,
     machine_keys: &ts_keys::MachineKeyPair,
     stream: Io,
@@ -246,7 +250,7 @@ where
             return Err(Error::InvalidUrl(url.clone()));
         }
     };
-    let control_public_key = crate::client::fetch_control_key(url).await?;
+    let control_public_key = crate::client::fetch_control_key(network, url).await?;
 
     let (handshake, init_msg) = ts_control_noise::Handshake::initialize(
         &crate::client::CONTROL_PROTOCOL_VERSION,

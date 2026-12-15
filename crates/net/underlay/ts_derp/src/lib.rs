@@ -96,6 +96,13 @@ pub struct ServerConnInfo {
 }
 
 impl ServerConnInfo {
+    /// Build a request URL using the logical server even for fixed-IP or proxy dials.
+    pub fn https_url(&self, path: &str) -> Result<url::Url, url::ParseError> {
+        let mut url = url::Url::parse(&format!("https://{}:{}/", self.hostname, self.https_port))?;
+        url.set_path(path);
+        Ok(url)
+    }
+
     /// Convenience helper to create a [`ServerConnInfo`] from an HTTPS URL.
     ///
     /// The only canonical way to obtain a [`ServerConnInfo`] is by downloading the DERP

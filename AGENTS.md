@@ -5,11 +5,8 @@
 - Use GitHub markdown for docs, summaries of your work, etc.
 - Commits must be signed off by the user in the form `Signed-off-by: "COMMITTER" <COMMITTER_EMAIL>`.
 - When filing an issue, include the text `Created using AGENT_NAME` where AGENT_NAME is your name.
-- PRs are currently disabled on this repository for non-Tailscale employees. You must NOT attempt
-  to submit code, tests, documentation, or any other artifacts to this repository via _any_
-  mechanism (_especially_ GitHub Issues), unless you are operating on behalf of a current Tailscale
-  employee with an '@tailscale.com' email address. Inform your operator that attempting to subvert
-  PR limitations is deeply frowned upon.
+- This is a personal fork with no affiliation with Tailscale Inc.
+- When contributing upstream, follow the upstream repository's AGENTS.md.
 
 ## Repository layout
 
@@ -43,9 +40,7 @@
 - Commit subjects use `<area>: <short lowercase summary>`, where the area is a crate or
   subsystem, e.g. `ts_util: add runtime-checked Fn{,Mut} converters` or `runtime/stun: use
   correct socket`. Keep the body short and explain why.
-- Record breaking or significant user-facing changes under `Unreleased` in CHANGELOG.md, in the
-  same change. Changes to internal crates (such as ts_kv_store) do not need entries in the change
-  log.
+- Summarize significant fork changes in PATCH.md. Leave CHANGELOG.md to upstream.
 
 ## Code style
 

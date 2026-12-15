@@ -7,9 +7,9 @@ pub use http::{
 };
 use http_body_util::{Empty, Full};
 use hyper::body::Incoming;
-use tokio::net::TcpStream;
 
 mod client;
+pub mod dial;
 mod error;
 pub mod http1;
 pub mod http2;
@@ -100,8 +100,9 @@ pub fn make_upgrade_req(
     // Use POST for the upgrade request. Some server implementations accept both
     // GET and POST, but others (e.g. Go's testcontrol) only accept POST. POST
     // is what Go's controlhttp client sends, so use it for widest compatibility.
+    let (host, authority) = host_header(u).ok_or(Error::InvalidInput)?;
     let mut req = Request::post(u.as_str())
-        .header(HOST, u.host_str().ok_or(Error::InvalidInput)?)
+        .header(host, authority)
         .header(UPGRADE, protocol)
         .header(CONNECTION, "Upgrade")
         .body(EmptyBody::new())
@@ -115,20 +116,26 @@ pub fn make_upgrade_req(
     Ok(req)
 }
 
-/// Produce a `Host` header for the given URL.
+/// Produce a `Host` header including any non-default port.
 ///
 /// Returns `None` if `u.host_str()` is `None` or includes non-ascii-printable characters.
 pub fn host_header(u: &url::Url) -> Option<(HeaderName, HeaderValue)> {
-    Some((HOST, HeaderValue::from_str(u.host_str()?).ok()?))
+    u.host_str()?;
+    Some((
+        HOST,
+        HeaderValue::from_str(&u[url::Position::BeforeHost..url::Position::AfterPort]).ok()?,
+    ))
 }
 
-async fn dial_tcp(url: &url::Url) -> Result<TcpStream, Error> {
-    let conn = TcpStream::connect((
+async fn dial_tcp(network: &dyn dial::Dialer, url: &url::Url) -> Result<dial::Connection, Error> {
+    let (conn, _) = dial::connect(
+        network,
         url.host_str().ok_or(Error::InvalidInput)?,
         url.port_or_known_default()
             .ok_or(Error::InvalidInput)
             .inspect_err(|_err| tracing::error!("unknown url port"))?,
-    ))
+        None,
+    )
     .await
     .map_err(|e| {
         tracing::error!(error = %e, %url, "dialing tcp");
@@ -139,9 +146,10 @@ async fn dial_tcp(url: &url::Url) -> Result<TcpStream, Error> {
 }
 
 async fn dial_tls(
+    network: &dyn dial::Dialer,
     url: &url::Url,
     alpn: impl IntoIterator<Item = Vec<u8>>,
-) -> Result<ts_tls_util::TlsStream<TcpStream>, Error> {
+) -> Result<ts_tls_util::TlsStream<dial::Connection>, Error> {
     let server_name = ts_tls_util::server_name(url)
         .ok_or_else(|| {
             tracing::error!(%url, "parsing server name");
@@ -149,7 +157,7 @@ async fn dial_tls(
         })?
         .to_owned();
 
-    let conn = dial_tcp(url).await?;
+    let conn = dial_tcp(network, url).await?;
 
     ts_tls_util::connect_alpn(server_name, conn, alpn)
         .await
@@ -158,4 +166,16 @@ async fn dial_tls(
 
             Error::Io
         })
+}
+
+#[test]
+fn upgrade_requires_a_host_and_preserves_ipv6_authority() {
+    let hostless = url::Url::parse("file:///derp").unwrap();
+    assert!(matches!(
+        make_upgrade_req(&hostless, "DERP", []),
+        Err(Error::InvalidInput)
+    ));
+    let url = url::Url::parse("https://[2001:db8::1]:8443/derp").unwrap();
+    let req = make_upgrade_req(&url, "DERP", []).unwrap();
+    assert_eq!(req.headers()[HOST], "[2001:db8::1]:8443");
 }

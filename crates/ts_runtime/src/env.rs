@@ -27,18 +27,20 @@ pub struct Env {
     pub registry: ActorRef<Registry>,
 
     pub keys: Arc<ts_keys::NodeState>,
+    pub network: crate::network::Network,
 
     notifier: ts_kv_store_kameo::Notifier<kv::KvStore>,
 }
 
 impl Env {
-    pub fn new(keys: ts_keys::NodeState) -> Self {
+    pub fn new(keys: ts_keys::NodeState, network: crate::network::Network) -> Self {
         let notifier = ts_kv_store_kameo::Notifier::new();
         Self {
             bus: RetainedBus::spawn_default(),
             scheduler: Scheduler::spawn_default(),
             registry: Registry::spawn_default(),
             keys: Arc::new(keys),
+            network,
             notifier,
         }
     }

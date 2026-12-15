@@ -11,7 +11,6 @@ use ts_http_util::Client as _;
 use ts_keys::{NodeKeyPair, NodePublicKey};
 use ts_packet::PacketMut;
 use ts_transport::{BatchRecvIter, BatchSendIter, DynEndpoint, UnderlayTransport};
-use url::Url;
 
 use crate::{
     Error, ServerConnInfo, frame,
@@ -32,13 +31,17 @@ pub struct Client<Io> {
 /// Establish and upgrade a http connection to the derp region.
 #[tracing::instrument(skip_all, err)]
 pub async fn connect<'c>(
+    network: &dyn ts_http_util::dial::Dialer,
     region: impl IntoIterator<Item = &'c ServerConnInfo>,
 ) -> Result<Option<DefaultIo>, Error> {
-    let Some((conn, _, addr)) = crate::dial::dial_region_tls(region).await.unwrap() else {
+    let Some((conn, server, _)) = crate::dial::dial_region_tls(network, region)
+        .await
+        .map_err(std::io::Error::other)?
+    else {
         return Ok(None);
     };
 
-    let url = Url::parse(&format!("https://{addr}/derp"))?;
+    let url = server.https_url("/derp")?;
 
     let client = ts_http_util::http1::connect(conn).await?;
 
@@ -211,10 +214,13 @@ where
 impl Client<DefaultIo> {
     /// Connect to and handshake with the derp server with the given URL over HTTP.
     pub async fn connect<'c>(
+        network: &dyn ts_http_util::dial::Dialer,
         region: impl IntoIterator<Item = &'c ServerConnInfo>,
         node_keypair: &NodeKeyPair,
     ) -> Result<Self, Error> {
-        let conn = connect(region).await?.unwrap();
+        let conn = connect(network, region)
+            .await?
+            .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotConnected))?;
 
         Client::handshake(conn, node_keypair).await
     }
