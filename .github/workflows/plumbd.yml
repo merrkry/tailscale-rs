@@ -1,0 +1,47 @@
+name: Plumbd networking
+
+on:
+  push:
+    branches: [plumbd]
+  pull_request:
+    branches: [plumbd]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  network:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_INCREMENTAL: "0"
+      NETWORK: >-
+        -p ts_control -p ts_derp -p ts_runtime -p ts_netcheck
+        -p ts_netmon -p ts_dataplane -p ts_http_util -p ts_tls_util
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check formatting and workspace conventions
+        run: |
+          rustup toolchain install nightly --profile minimal --component rustfmt
+          cargo +nightly fmt --all --check
+          cargo run --locked -p checks
+      - name: Lint the networking crates and their callers
+        run: |
+          read -ra network <<< "$NETWORK"
+          packages=("${network[@]}" -p tailscale -p ts_cli_util -p ts_devtools)
+          cargo clippy --locked "${packages[@]}" --all-features --no-deps --lib -- -D warnings
+          cargo clippy --locked "${packages[@]}" --all-features --no-deps \
+            --bins --examples --tests --benches -- -D warnings -A missing_docs
+      - name: Test networking with the built-in stack
+        run: |
+          read -ra network <<< "$NETWORK"
+          cargo test --locked "${network[@]}" --all-features
+      - name: Test the runtime with an external stack
+        run: cargo test --locked -p ts_runtime --no-default-features
