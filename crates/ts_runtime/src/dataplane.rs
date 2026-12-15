@@ -3,7 +3,7 @@ use std::{
     sync::Arc,
 };
 
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use kameo::{
     actor::{ActorRef, Spawn},
     message::{Context, Message, StreamMessage},
@@ -28,8 +28,16 @@ use crate::{
 const KV_OWNER: ts_kv_store::Owner = ts_kv_store::Owner("dataplane");
 
 pub struct DataplaneActor {
+    worker: ActorRef<crate::ErasedTask>,
     dataplane: Arc<ts_dataplane::async_tokio::DataPlane>,
     env: Env,
+}
+
+// Supervisor shutdown does not forward stop notifications to sibling links.
+impl Drop for DataplaneActor {
+    fn drop(&mut self) {
+        self.worker.kill();
+    }
 }
 
 #[kameo::messages]
@@ -131,15 +139,23 @@ impl kameo::Actor for DataplaneActor {
 
         let task_dataplane = dataplane.clone();
 
-        Task::spawn_link(&slf, async move {
-            task_dataplane.run().await;
-        })
+        let worker = Task::spawn_link(
+            &slf,
+            async move {
+                task_dataplane.run().await;
+            }
+            .boxed(),
+        )
         .await;
 
         tracing::trace!("dataplane running");
         env.register(None, &slf).await?;
 
-        Ok(Self { dataplane, env })
+        Ok(Self {
+            dataplane,
+            env,
+            worker,
+        })
     }
 }
 

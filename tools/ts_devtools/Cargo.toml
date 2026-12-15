@@ -25,6 +25,7 @@ ts_keys.workspace = true
 ts_packetfilter.workspace = true
 ts_packetfilter_state.workspace = true
 ts_derp.workspace = true
+ts_http_util.workspace = true
 
 [lints]
 workspace = true

@@ -132,6 +132,7 @@ pub async fn register(
         node_key: node_public_key,
         hostinfo: HostInfo {
             hostname: config.hostname.as_deref(),
+            request_tags: config.request_tags(),
             app: &config.format_client_name(),
             ipn_version: crate::PKG_VERSION,
             ..Default::default()
@@ -152,7 +153,6 @@ pub async fn register(
     let register_url = control_url.join("machine/register")?;
     tracing::trace!(
         url = %register_url.as_str(),
-        %body,
         "sending registration request"
     );
 
@@ -172,21 +172,23 @@ pub async fn register(
     tracing::debug!(%status, "received registration response");
 
     if !status.is_success() {
-        // Attempt to collect the body to log the error, truncating to prevent spamming the logs.
-        let mut body = response.collect_bytes().await.unwrap_or_default();
-        body.truncate(512);
-        let body = core::str::from_utf8(&body).unwrap_or("<invalid utf8>");
-        tracing::error!(%body, %status, "registration failed");
-
+        if matches!(status.as_u16(), 401 | 403) {
+            return Err(RegistrationError::MachineNotAuthorized(None));
+        }
+        tracing::error!(%status, "registration failed");
         return Err(RegistrationError::Internal(InternalErrorKind::Http));
     }
 
     let body = response.collect_bytes().await?;
     let body = core::str::from_utf8(&body)?;
 
-    tracing::trace!(registration_response_body = %body);
+    registration_result(serde_json::from_str(body)?)
+}
 
-    let register_resp: RegisterResponse = serde_json::from_str(body)?;
+fn registration_result(register_resp: RegisterResponse<'_>) -> Result<(), RegistrationError> {
+    if !register_resp.error.is_empty() || register_resp.node_key_expired {
+        return Err(RegistrationError::MachineNotAuthorized(None));
+    }
 
     if !register_resp.machine_authorized {
         if !register_resp.auth_url.is_empty() {
@@ -198,5 +200,40 @@ pub async fn register(
         }
     } else {
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn registration_error_or_expiry_overrides_authorization() {
+        let mut response: RegisterResponse = serde_json::from_str(
+            r#"{
+            "User":{"ID":1},"Login":{"ID":1,"Provider":"test","LoginName":"node"},
+            "MachineAuthorized":true,"Error":"","NodeKeyExpired":false,"AuthURL":""
+        }"#,
+        )
+        .unwrap();
+        assert_eq!(registration_result(response.clone()), Ok(()));
+        response.error = "rejected";
+        assert_eq!(
+            registration_result(response.clone()),
+            Err(RegistrationError::MachineNotAuthorized(None))
+        );
+        response.error = "";
+        response.node_key_expired = true;
+        assert_eq!(
+            registration_result(response.clone()),
+            Err(RegistrationError::MachineNotAuthorized(None))
+        );
+        response.node_key_expired = false;
+        response.machine_authorized = false;
+        response.auth_url = "https://login.invalid/";
+        assert!(matches!(
+            registration_result(response),
+            Err(RegistrationError::MachineNotAuthorized(Some(_)))
+        ));
     }
 }

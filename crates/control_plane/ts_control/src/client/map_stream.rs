@@ -12,12 +12,19 @@ use url::Url;
 
 use crate::{DialPlan, NodeId, NodeStatus};
 
+/// Failure while requesting a network map.
 #[derive(Debug, thiserror::Error, Clone, Copy, Eq, PartialEq)]
 pub enum MapStreamError {
+    /// Control explicitly denied access to the map.
+    #[error("map access denied")]
+    Unauthorized,
+    /// The map request could not be serialized.
     #[error("serialization error")]
     SerDe,
+    /// The HTTP exchange failed.
     #[error("unsuccessful HTTP request or upgrade")]
     Http,
+    /// A recoverable transport failure.
     #[error("Network error")]
     NetworkError,
 }
@@ -48,7 +55,7 @@ impl From<MapStreamError> for crate::Error {
                 crate::InternalErrorKind::SerDe,
                 crate::Operation::MapRequest,
             ),
-            MapStreamError::Http => {
+            MapStreamError::Http | MapStreamError::Unauthorized => {
                 crate::Error::Internal(crate::InternalErrorKind::Http, crate::Operation::MapRequest)
             }
             MapStreamError::NetworkError => {
@@ -83,6 +90,10 @@ pub type FilterUpdate = (Option<pf::Ruleset>, BTreeMap<String, Option<pf::Rulese
 /// An update to the netmap state produced from a mapresponse.
 #[derive(Debug)]
 pub struct StateUpdate {
+    /// A missing DNS configuration leaves the previous settings in place.
+    pub dns: Option<crate::dns::Config>,
+    /// Control revoked this node's authorization or marked the key expired.
+    pub revoked: bool,
     /// New derp map is available (the control runner in ts_runtime feeds this into the kv store,
     /// other users should subscribe to the kv store rather than use this directly. Note(nrc): I
     /// didn't see a good way to separate this out from the rest of `StateUpdate`, but I feel
@@ -202,6 +213,11 @@ pub fn map_stream(reader: impl AsyncRead + Unpin) -> impl Stream<Item = StateUpd
         Some((
             StateUpdate {
                 peer_update,
+                dns: map_response.dns_config.map(Into::into),
+                revoked: map_response
+                    .node
+                    .as_ref()
+                    .is_some_and(|n| n.expired || !n.machine_authorized),
                 node: map_response.node.as_ref().map(Into::into),
                 derp: map_response
                     .derp_map
@@ -271,6 +287,9 @@ pub async fn send_map_request(
     let status = resp.status();
     tracing::trace!(?status, "received map response");
 
+    if matches!(status.as_u16(), 401 | 403) {
+        return Err(MapStreamError::Unauthorized);
+    }
     if !status.is_success() {
         tracing::error!(
             status = status.as_u16(),
@@ -280,4 +299,37 @@ pub async fn send_map_request(
     }
 
     Ok(resp.into_read())
+}
+
+#[cfg(test)]
+mod tests {
+    use futures_util::StreamExt as _;
+
+    #[tokio::test]
+    async fn dns_delta_distinguishes_omission_from_reset() {
+        let mut bytes = Vec::new();
+        for msg in [
+            r#"{"DNSConfig":{"Proxied":true,"Domains":["example.test"],
+                  "Routes":{"example.test":null,"private.test":[{"Addr":"192.0.2.1"}]},
+                  "Resolvers":[{"Addr":"https://dns.test/query","BootstrapResolution":["192.0.2.2"]}]}}"#,
+            r#"{"KeepAlive":true}"#,
+            r#"{"DNSConfig":{}}"#,
+        ] {
+            bytes.extend_from_slice(&(msg.len() as u32).to_le_bytes());
+            bytes.extend_from_slice(msg.as_bytes());
+        }
+        let stream = super::map_stream(bytes.as_slice());
+        tokio::pin!(stream);
+        let config = stream.next().await.unwrap().dns.unwrap();
+        assert!(config.magic_dns);
+        assert!(config.routes["example.test"].is_empty());
+        assert_eq!(config.routes["private.test"][0].addr, "192.0.2.1:53");
+        assert_eq!(config.resolvers[0].bootstrap[0].to_string(), "192.0.2.2");
+        assert_eq!(config.search_domains, ["example.test"]);
+        assert_eq!(stream.next().await.unwrap().dns, None);
+        assert_eq!(
+            stream.next().await.unwrap().dns,
+            Some(crate::dns::Config::default())
+        );
+    }
 }

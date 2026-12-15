@@ -18,6 +18,7 @@ ignored = ["tokio-test"]
 ts_bart.workspace = true
 ts_bart_packetfilter.workspace = true
 ts_control.workspace = true
+ts_http_util.workspace = true
 ts_dataplane.workspace = true
 ts_disco_protocol.workspace = true
 ts_keys.workspace = true
@@ -25,7 +26,7 @@ ts_kv_store.workspace = true
 ts_kv_store_kameo.workspace = true
 ts_netcheck.workspace = true
 ts_netmon.workspace = true
-ts_netstack_smoltcp = { workspace = true, features = ["tokio"] }
+ts_netstack_smoltcp = { workspace = true, optional = true, features = ["tokio"] }
 ts_packet.workspace = true
 ts_packetfilter = { workspace = true, features = ["checking-filter"] }
 ts_packetfilter_state.workspace = true
@@ -59,6 +60,8 @@ itertools.workspace = true
 tokio-test = "0.4"
 
 [features]
+default = ["smoltcp"]
+smoltcp = ["dep:ts_netstack_smoltcp"]
 console = ["kameo/console"]
 otel = ["kameo/otel", "kameo/tracing"]
 

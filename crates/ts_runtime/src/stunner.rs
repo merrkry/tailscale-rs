@@ -153,11 +153,19 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for Stunner {
             });
 
         // Loop over these servers separately since we can't hold a kv store iterator over an await point.
-        for host in use_dns {
-            let addr = tokio::net::lookup_host(host)
+        for (host, port) in use_dns {
+            let addr = self
+                .env
+                .network
+                .relay
+                .resolve(&host)
                 .await
+                .inspect_err(
+                    |error| tracing::debug!(%host, %error, "skipping unresolved STUN server"),
+                )
                 .ok()
-                .and_then(|mut x| x.next());
+                .and_then(|ips| ips.into_iter().find(|ip| ip.is_ipv4()))
+                .map(|ip| SocketAddr::new(ip, port));
 
             let Some(addr) = addr else {
                 continue;

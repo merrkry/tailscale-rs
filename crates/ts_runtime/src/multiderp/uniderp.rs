@@ -105,6 +105,7 @@ impl kameo::Actor for Uniderp {
             home_derp_rx,
             to_dataplane,
             keys: args.env.keys.node_keys.clone(),
+            dialer: args.env.network.relay.clone(),
             from_dataplane: Arc::new(Mutex::new(from_dataplane)),
         };
 
@@ -130,12 +131,14 @@ impl kameo::Actor for Uniderp {
         _: WeakActorRef<Self>,
         _: ActorStopReason,
     ) -> Result<(), Self::Error> {
-        self.env
+        self.task.kill();
+        let _ = self
+            .env
             .tell::<Multiderp, _>(
                 None,
                 SetRegionTransportId(self.runner_state.region_id, None),
             )
-            .await?;
+            .await;
 
         Ok(())
     }
@@ -217,6 +220,7 @@ struct Runner {
     to_dataplane: Tx<FromUnderlay>,
     from_dataplane: Arc<Mutex<Rx<ToUnderlay>>>,
     keys: NodeKeyPair,
+    dialer: Arc<dyn ts_http_util::dial::Dialer>,
 }
 
 impl Runner {
@@ -260,7 +264,9 @@ impl Runner {
     ) -> Result<impl UnderlayTransport<Error = ts_derp::Error> + 'static, ts_derp::Error> {
         tracing::trace!("establishing derp connection");
 
-        let transport = ts_derp::DefaultClient::connect(&self.region.servers, &self.keys).await?;
+        let transport =
+            ts_derp::DefaultClient::connect(&*self.dialer, &self.region.servers, &self.keys)
+                .await?;
 
         if let Some((info, pending)) = pending {
             tracing::trace!("sending queued packet");

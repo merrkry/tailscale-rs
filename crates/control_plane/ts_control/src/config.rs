@@ -31,6 +31,11 @@ pub struct Config {
 }
 
 impl Config {
+    /// Requested ACL tags for registration and subsequent host info updates.
+    pub fn request_tags(&self) -> Option<Vec<&str>> {
+        (!self.tags.is_empty()).then(|| self.tags.iter().map(String::as_str).collect())
+    }
+
     /// Get the full client name as a string.
     ///
     /// This takes the form `tailscale-rs ({client_name})`, where the parenthetical is only

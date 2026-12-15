@@ -16,6 +16,7 @@ mod config;
 mod control_dialer;
 mod derp;
 mod dial_plan;
+pub mod dns;
 mod map_request_builder;
 mod node;
 

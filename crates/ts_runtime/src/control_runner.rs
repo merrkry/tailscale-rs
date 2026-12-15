@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use futures::StreamExt;
 use kameo::{
-    actor::{ActorRef, Spawn},
+    actor::{ActorRef, Spawn, WeakActorRef},
     message::{Context, StreamMessage},
     prelude::{Message, ReplySender},
     reply::DelegatedReply,
@@ -11,7 +11,7 @@ use kameo::{
 };
 use ts_control::{
     ControlDialer, DialPlan, Endpoint, Error as ControlError, Node, RegistrationError, StateUpdate,
-    client::{HttpConn, handle_ping, map_stream, send_map_request},
+    client::{HttpConn, MapStreamError, handle_ping, map_stream, send_map_request},
 };
 
 use crate::{
@@ -27,6 +27,7 @@ use crate::{
 /// This actor is responsible for proxying the map response stream onto the message bus.
 pub struct ControlRunner {
     params: Params,
+    _registration_target: Arc<WeakActorRef<Self>>,
     state: RegState,
 
     endpoints: Vec<Endpoint>,
@@ -83,6 +84,8 @@ pub struct Params {
     /// Auth key (if needed).
     pub(crate) auth_key: Option<String>,
 
+    pub(crate) observer: Option<Arc<dyn crate::network::Observer>>,
+
     /// The [`Env`] for this actor.
     pub(crate) env: Env,
 }
@@ -120,8 +123,11 @@ impl kameo::Actor for ControlRunner {
             )
             .await?;
 
+        // A WeakActorRef still owns the links that store this child factory.
+        // Keep the factory from retaining its own supervisor and the node's I/O.
+        let target = Arc::new(slf.downgrade());
         Task::supervise_with(&slf, {
-            let aref = slf.downgrade();
+            let aref = Arc::downgrade(&target);
             let client = client.clone();
             let params = params.clone();
 
@@ -145,10 +151,10 @@ impl kameo::Actor for ControlRunner {
                         .await;
 
                         if let Err(RegistrationError::MachineNotAuthorized(Some(u))) = result {
-                            tracing::warn!(auth_url = %u, "machine not authorized");
+                            tracing::warn!("machine not authorized");
                             followup = Some(u.clone());
 
-                            let Some(aref) = aref.upgrade() else {
+                            let Some(aref) = aref.upgrade().and_then(|r| r.upgrade()) else {
                                 // if the control runner is dead, we should die shortly, no reason
                                 // to keep running.
                                 return;
@@ -161,7 +167,7 @@ impl kameo::Actor for ControlRunner {
                             continue;
                         }
 
-                        let Some(aref) = aref.upgrade() else {
+                        let Some(aref) = aref.upgrade().and_then(|r| r.upgrade()) else {
                             return;
                         };
                         drop(aref.tell(RegisterResult(result.map(|_| client))).await);
@@ -187,6 +193,7 @@ impl kameo::Actor for ControlRunner {
         params.env.register(None, &slf).await?;
 
         Ok(Self {
+            _registration_target: target,
             state: RegState::NotRegistered {
                 pending_auth_requests: Default::default(),
             },
@@ -327,27 +334,41 @@ impl ControlRunner {
         let mut request = mrb.build();
         let host_info = request.host_info.get_or_insert_default();
         host_info.app = &client_name;
+        host_info.request_tags = self.params.config.request_tags();
         host_info.ipn_version = ts_control::PKG_VERSION;
 
         f(request).await
     }
 
-    async fn update_map_request(&self) {
+    fn map_error(&self, error: MapStreamError, ctx: &mut Context<Self, ()>) {
+        if error == MapStreamError::Unauthorized
+            && let Some(observer) = &self.params.observer
+        {
+            observer.unauthorized();
+        }
+        tracing::warn!(%error, "map request failed, reconnecting");
+        ctx.stop();
+    }
+
+    async fn update_map_request(&self, ctx: &mut Context<Self, ()>) {
         let RegState::Registered(conn) = &self.state else {
             tracing::debug!("attempt to update map request while not registered");
             return;
         };
 
-        self.with_map_request(false, async |req| {
-            send_map_request(
-                req,
-                &self.params.config.server_url.join("machine/map").unwrap(),
-                conn,
-            )
+        if let Err(error) = self
+            .with_map_request(false, async |req| {
+                send_map_request(
+                    req,
+                    &self.params.config.server_url.join("machine/map").unwrap(),
+                    conn,
+                )
+                .await
+            })
             .await
-        })
-        .await
-        .unwrap();
+        {
+            self.map_error(error, ctx);
+        }
     }
 }
 
@@ -359,6 +380,9 @@ impl Message<AuthRequired> for ControlRunner {
         AuthRequired(auth_url): AuthRequired,
         _ctx: &mut Context<Self, Self::Reply>,
     ) {
+        if let Some(observer) = &self.params.observer {
+            observer.login(auth_url.as_str());
+        }
         let RegState::NotRegistered {
             pending_auth_requests,
         } = core::mem::replace(&mut self.state, RegState::AuthRequired(auth_url.clone()))
@@ -386,7 +410,10 @@ impl Message<RegisterResult> for ControlRunner {
         let conn = match msg.0 {
             Ok(conn) => conn,
             Err(RegistrationError::MachineNotAuthorized(None)) => {
-                tracing::error!("auth key rejected");
+                tracing::error!("registration rejected");
+                if let Some(observer) = &self.params.observer {
+                    observer.unauthorized();
+                }
                 self.state
                     .update(RegState::AuthKeyRejected, AuthResponse::KeyRejected);
 
@@ -399,17 +426,26 @@ impl Message<RegisterResult> for ControlRunner {
             }
         };
 
+        if let Some(observer) = &self.params.observer {
+            observer.authorized();
+        }
         self.state
             .update(RegState::Registered(conn.clone()), AuthResponse::Authorized);
 
-        let reader = self
+        let result = self
             .with_map_request(true, async |req| {
                 let map_url = self.params.config.server_url.join("machine/map").unwrap();
 
                 send_map_request(req, &map_url, &conn).await
             })
-            .await
-            .unwrap();
+            .await;
+        let reader = match result {
+            Ok(reader) => reader,
+            Err(error) => {
+                self.map_error(error, ctx);
+                return;
+            }
+        };
 
         let stream = map_stream(reader).map(Arc::new);
 
@@ -446,6 +482,19 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
             }
         };
 
+        if let Some(observer) = &self.params.observer {
+            if msg.revoked {
+                observer.unauthorized();
+            } else {
+                observer.configure(
+                    msg.node
+                        .as_ref()
+                        .map(|n| (n.tailnet_address.ipv4.addr(), n.tailnet_address.ipv6.addr())),
+                    msg.dns.as_ref(),
+                );
+            }
+        }
+
         if let RegState::Registered(conn) = &self.state {
             let _ = handle_ping(&msg, &self.params.config.server_url, conn).await;
         }
@@ -471,13 +520,8 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
             self.self_node = Some(node.clone());
         }
 
-        if let Some(derp_map) = &msg.derp {
-            let mut txn = self.params.env.kv_store().begin_transaction(KV_OWNER);
-            txn.DerpMap.clear();
-            for (id, region) in derp_map {
-                txn.DerpMap.insert(*id, region.clone());
-            }
-            txn.commit().unwrap();
+        if let Some(map) = &msg.derp {
+            update_derp_map(self.params.env.kv_store(), map);
         }
 
         if let Err(e) = self.params.env.publish(msg).await {
@@ -502,16 +546,36 @@ impl Message<StreamMessage<Arc<StateUpdate>, (), ()>> for ControlRunner {
     }
 }
 
+// A latency report can prompt control to resend the same DERP map.
+// Replacing it unconditionally would trigger another probe and report.
+fn update_derp_map(store: &kv::KvStore, map: &ts_control::DerpMap) -> bool {
+    let mut txn = store.begin_transaction(KV_OWNER);
+    if txn.DerpMap.len() == map.len()
+        && txn
+            .DerpMap
+            .iter()
+            .all(|(id, region)| map.get(id) == Some(region))
+    {
+        return false;
+    }
+    txn.DerpMap.clear();
+    for (id, region) in map {
+        txn.DerpMap.insert(*id, region.clone());
+    }
+    txn.commit().unwrap();
+    true
+}
+
 impl Message<direct::NewEndpoints> for ControlRunner {
     type Reply = ();
 
-    async fn handle(&mut self, msg: direct::NewEndpoints, _ctx: &mut Context<Self, Self::Reply>) {
+    async fn handle(&mut self, msg: direct::NewEndpoints, ctx: &mut Context<Self, Self::Reply>) {
         if self.endpoints == msg.0.as_ref() {
             return;
         }
 
         self.endpoints = msg.0.to_vec();
-        self.update_map_request().await;
+        self.update_map_request(ctx).await;
     }
 }
 
@@ -526,7 +590,7 @@ impl Message<ts_kv_store_kameo::Message<kv::Notification>> for ControlRunner {
         match msg {
             StreamMessage::Next(notifications) => {
                 if kv::has_derp_latency(&notifications) {
-                    self.update_map_request().await;
+                    self.update_map_request(ctx).await;
                 }
             }
             StreamMessage::Finished(()) => {
@@ -565,7 +629,11 @@ impl DialerActor {
     #[message]
     async fn dial_next(&mut self, url: url::Url) -> Result<HttpConn, ts_control::Error> {
         self.dialer
-            .full_connect_next(&url, &self.env.keys.machine_keys)
+            .full_connect_next(
+                &*self.env.network.control,
+                &url,
+                &self.env.keys.machine_keys,
+            )
             .await
     }
 
@@ -573,4 +641,28 @@ impl DialerActor {
     fn update_dial_plan(&mut self, dial_plan: DialPlan) -> bool {
         self.dialer.update_dial_plan(&dial_plan)
     }
+}
+
+#[test]
+fn repeated_derp_maps_do_not_restart_measurement() {
+    let store = kv::KvStore::new();
+    let id = ts_derp::RegionId(1.try_into().unwrap());
+    let mut map = ts_control::DerpMap::from([(
+        id,
+        ts_control::DerpRegion {
+            info: ts_derp::RegionInfo {
+                name: "Local".into(),
+                code: "lab".into(),
+                no_measure_no_home: false,
+            },
+            servers: Vec::new(),
+        },
+    )]);
+    assert!(update_derp_map(&store, &map));
+    assert!(!update_derp_map(&store, &map));
+    map.get_mut(&id).unwrap().info.no_measure_no_home = true;
+    assert!(update_derp_map(&store, &map));
+    map.clear();
+    assert!(update_derp_map(&store, &map));
+    assert!(store.DerpMap.is_empty());
 }

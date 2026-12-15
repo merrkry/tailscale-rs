@@ -22,6 +22,18 @@ static ROOT_CERT_STORE: LazyLock<Arc<RootCertStore>> = LazyLock::new(|| {
     })
 });
 
+// Embedders can enable multiple rustls providers in the same process.
+// Choose ours locally without changing the process-wide default.
+fn client_builder() -> std::io::Result<
+    tokio_rustls::rustls::ConfigBuilder<ClientConfig, tokio_rustls::rustls::WantsVerifier>,
+> {
+    ClientConfig::builder_with_provider(Arc::new(
+        tokio_rustls::rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(std::io::Error::other)
+}
+
 /// Establishes a TLS stream with a server over an existing connection.
 ///
 /// See module-level documentation for information on root certificates.
@@ -45,7 +57,7 @@ where
     Io: AsyncRead + AsyncWrite + Unpin,
 {
     // TODO(npry): custom tls cert verifier to support commonname overrides and self-signed certs
-    let mut rustls_config = ClientConfig::builder()
+    let mut rustls_config = client_builder()?
         .with_root_certificates(ROOT_CERT_STORE.clone())
         .with_no_client_auth();
 

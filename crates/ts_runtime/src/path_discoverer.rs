@@ -92,8 +92,8 @@ impl kameo::Actor for PathDiscoverer {
         _: WeakActorRef<Self>,
         _: ActorStopReason,
     ) -> Result<(), Self::Error> {
-        self.best_paths.clear();
-        self.publish_best_paths().await;
+        // The bus may have already stopped during node shutdown.
+        let _ = self.env.publish(BestPaths(Arc::default())).await;
 
         Ok(())
     }
@@ -126,7 +126,7 @@ impl Message<ActivePeers> for PathDiscoverer {
         let mut any_deleted = false;
         for to_delete in self.active_peers.difference(&msg) {
             // deletions are handled by the PeerPds themselves
-            any_deleted = any_deleted || self.best_paths.remove(to_delete).is_some();
+            any_deleted |= self.best_paths.remove(to_delete).is_some();
         }
 
         if any_deleted {
@@ -137,27 +137,30 @@ impl Message<ActivePeers> for PathDiscoverer {
     }
 }
 
+impl PeerBestPath {
+    fn apply(self, active: &ActivePeers, paths: &mut BestPathMap) -> bool {
+        // The peer actor can still have a report in transit when it stops.
+        if !active.contains(&self.peer) {
+            return false;
+        }
+        match self.ep {
+            Some(ep) if paths.get(&self.peer) != Some(&ep) => {
+                paths.insert(self.peer, ep);
+                true
+            }
+            Some(_) => false,
+            None => paths.remove(&self.peer).is_some(),
+        }
+    }
+}
+
 impl Message<PeerBestPath> for PathDiscoverer {
     type Reply = ();
 
-    async fn handle(
-        &mut self,
-        PeerBestPath { peer, ep }: PeerBestPath,
-        _ctx: &mut Context<Self, Self::Reply>,
-    ) {
-        let changed = match ep {
-            Some(ep) => {
-                let ret = self.best_paths.insert(peer, ep.clone());
-                ret != Some(ep)
-            }
-            None => self.best_paths.remove(&peer).is_some(),
-        };
-
-        if !changed {
-            return;
+    async fn handle(&mut self, report: PeerBestPath, _ctx: &mut Context<Self, Self::Reply>) {
+        if report.apply(&self.active_peers, &mut self.best_paths) {
+            self.publish_best_paths().await;
         }
-
-        self.publish_best_paths().await;
     }
 }
 
@@ -178,6 +181,19 @@ enum ProbeState {
         /// The transport used to perform this probe.
         transport: UnderlayTransportId,
     },
+}
+
+fn finish_round(
+    probes: &mut HashMap<DynEndpoint, ProbeState>,
+) -> Option<(UnderlayTransportId, DynEndpoint)> {
+    probes
+        .drain()
+        .filter_map(|(ep, state)| match state {
+            ProbeState::Success { latency, transport } => Some((latency, transport, ep)),
+            ProbeState::InFlight { .. } => None,
+        })
+        .min_by_key(|(latency, ..)| *latency)
+        .map(|(_, transport, ep)| (transport, ep))
 }
 
 /// Single-peer path discovery agent.
@@ -209,10 +225,6 @@ struct PeerPd {
     /// It is expected that we may get incoming pong traffic from endpoints not in this map, e.g.
     /// from timed out probes.
     tx_lookup: HashMap<TxId, DynEndpoint>,
-    /// Map holding the previous probe latencies for each endpoint (i.e. from the last probe
-    /// generation). This is used to decide a latency while the next probe is in-flight.
-    previous_probe_latencies: HashMap<(UnderlayTransportId, DynEndpoint), Duration>,
-
     this_node_endpoints: Arc<[ts_control::Endpoint]>,
 
     /// Peer's endpoints learned from control which can be used for disco coordination, i.e. which
@@ -248,6 +260,19 @@ impl PeerPd {
     }
 
     async fn start_probes(&mut self) {
+        // A round with no replies withdraws the direct route.
+        if self.started_probing {
+            self.tx_lookup.clear();
+            let best = finish_round(&mut self.current_probes);
+            self.env
+                .publish_noretain(PeerBestPath {
+                    peer: self.peer_id,
+                    ep: best,
+                })
+                .await
+                .unwrap();
+        }
+
         let Some(disco_key) = self.disco_key else {
             tracing::trace!("no disco key known for peer, can't send pings");
             return;
@@ -258,47 +283,16 @@ impl PeerPd {
             return;
         }
 
-        if self.this_node_endpoints.is_empty() {
-            tracing::trace!("no node endpoints, skip");
-            return;
-        }
-
         self.started_probing = true;
-
-        self.tx_lookup.clear();
-        self.previous_probe_latencies.clear();
-
-        let latencies_was_empty = self.previous_probe_latencies.is_empty();
-
-        for (ep, state) in self.current_probes.drain() {
-            let ProbeState::Success { latency, transport } = state else {
-                tracing::trace!(?ep, "probe did not succeed before next start_probe");
-                continue;
-            };
-
-            tracing::trace!(?ep, ?latency, "valid latency");
-            self.previous_probe_latencies
-                .insert((transport, ep), latency);
-        }
-
-        if latencies_was_empty != self.previous_probe_latencies.is_empty() {
-            let best = self
-                .previous_probe_latencies
-                .iter()
-                .min_by_key(|&(_, dur)| dur);
-
-            self.env
-                .publish_noretain(PeerBestPath {
-                    peer: self.peer_id,
-                    ep: best.map(|((transport, ep), _latency)| (*transport, ep.clone())),
-                })
-                .await
-                .unwrap();
-        }
 
         // Send `CallMeMaybe`s on all disco coordinator endpoints. Reminder: coord_endpoints_ctrl is
         // already filtered at reception-time by Endpoint::is_disco_coordinator.
-        for ep in &self.coord_endpoints_ctrl {
+        // An unadvertised socket can still probe known peer endpoints.
+        for ep in self
+            .coord_endpoints_ctrl
+            .iter()
+            .filter(|_| !self.this_node_endpoints.is_empty())
+        {
             let cmm_pkt = Disco::mk_pkt::<CallMeMaybe>(
                 CallMeMaybe::size_for_endpoint_count(self.this_node_endpoints.len()),
                 &self.env.keys.disco_keys,
@@ -441,7 +435,6 @@ impl kameo::Actor for PeerPd {
             env,
             peer_id,
             started_probing: false,
-            previous_probe_latencies: Default::default(),
             this_node_endpoints: Default::default(),
             disco_key: Default::default(),
             tx_lookup: Default::default(),
@@ -591,4 +584,48 @@ impl Message<IncomingDiscoMsg> for PeerPd {
             transport: msg.transport,
         };
     }
+}
+
+#[test]
+fn late_probe_cannot_restore_an_inactive_peer() {
+    let peer = PeerId(1);
+    let report = PeerBestPath {
+        peer,
+        ep: Some((
+            UnderlayTransportId(1),
+            DynEndpoint::udp(([192, 0, 2, 1], 41641).into()),
+        )),
+    };
+    let mut paths = BestPathMap::new();
+    assert!(!report.clone().apply(&ActivePeers::default(), &mut paths));
+    assert!(paths.is_empty());
+    assert!(report.apply(&Arc::new(HashSet::from([peer])), &mut paths));
+    assert!(paths.contains_key(&peer));
+}
+
+#[test]
+fn unanswered_round_withdraws_direct_path() {
+    let endpoint = DynEndpoint::udp(([192, 0, 2, 1], 41641).into());
+    let transport = UnderlayTransportId(1);
+    let mut probes = HashMap::from([(
+        endpoint.clone(),
+        ProbeState::Success {
+            latency: Duration::from_millis(12),
+            transport,
+        },
+    )]);
+    assert_eq!(
+        finish_round(&mut probes),
+        Some((transport, endpoint.clone()))
+    );
+    assert!(probes.is_empty());
+    probes.insert(
+        endpoint,
+        ProbeState::InFlight {
+            transaction: [0; 12],
+            sent: Instant::now(),
+        },
+    );
+    assert_eq!(finish_round(&mut probes), None);
+    assert!(probes.is_empty());
 }

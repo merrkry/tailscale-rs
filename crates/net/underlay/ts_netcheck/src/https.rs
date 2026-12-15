@@ -6,7 +6,6 @@ use std::{io, time::Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 use ts_derp::ServerConnInfo;
 use ts_http_util::{ClientExt, EmptyBody, Http1};
-use url::Url;
 
 /// Errors that may occur while probing derp latency.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -105,9 +104,10 @@ impl Default for Config {
 /// [`dial_region_tcp`][ts_derp::dial::dial_region_tcp] for more details on when
 /// servers are treated as not configured for reachability.
 pub async fn measure_https_latency<'c>(
+    network: &dyn ts_http_util::dial::Dialer,
     servers: impl IntoIterator<Item = &'c ServerConnInfo>,
     config: Config,
-) -> Option<(Duration, &'c ServerConnInfo, SocketAddr)> {
+) -> Option<(Duration, &'c ServerConnInfo, Option<SocketAddr>)> {
     if config.n_samples == 0 {
         tracing::warn!("requested to measure https latency with 0 samples");
         return None;
@@ -120,22 +120,23 @@ pub async fn measure_https_latency<'c>(
     let mut servers = servers.into_iter();
 
     loop {
-        let (conn, server, remote) = match ts_derp::dial::dial_region_tls(&mut servers).await {
-            Ok(Some(x)) => x,
-            Ok(None) => {
-                tracing::warn!("ran out of servers to dial");
-                return None;
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "dialing tls");
-                continue;
-            }
-        };
+        let (conn, server, remote) =
+            match ts_derp::dial::dial_region_tls(network, &mut servers).await {
+                Ok(Some(x)) => x,
+                Ok(None) => {
+                    tracing::warn!("ran out of servers to dial");
+                    return None;
+                }
+                Err(e) => {
+                    tracing::error!(error = %e, "dialing tls");
+                    continue;
+                }
+            };
 
         match measure_server_latency(conn, server, &config).await {
             Ok(dur) => return Some((dur, server, remote)),
             Err(e) => {
-                tracing::error!(error = %e, %remote, %server.hostname, "measuring server latency failed, try next server");
+                tracing::error!(error = %e, ?remote, %server.hostname, "measuring server latency failed, try next server");
             }
         }
     }
@@ -178,8 +179,8 @@ pub async fn measure_http_request(
     http_client: impl ts_http_util::Client<EmptyBody>,
     fail_on_status: bool,
 ) -> Result<Duration, Error> {
-    let url: Url = format!("https://{}/derp/latency-check", server.hostname)
-        .parse()
+    let url = server
+        .https_url("/derp/latency-check")
         .map_err(|_| Error::InvalidParam)?;
 
     let start = Instant::now();
@@ -211,11 +212,12 @@ mod test {
 
         let info = info();
 
-        let (latency, _info, remote) = measure_https_latency([&info], Default::default())
-            .await
-            .unwrap();
+        let (latency, _info, remote) =
+            measure_https_latency(&ts_http_util::dial::System, [&info], Default::default())
+                .await
+                .unwrap();
 
-        tracing::info!(?latency, %remote);
+        tracing::info!(?latency, ?remote);
     }
 
     /// Look at the output here to see the evidence for the `Default` instance for
@@ -230,16 +232,17 @@ mod test {
 
         let info = info();
 
-        let (conn, server, remote) = ts_derp::dial::dial_region_tls([&info])
-            .await
-            .unwrap()
-            .unwrap();
+        let (conn, server, remote) =
+            ts_derp::dial::dial_region_tls(&ts_http_util::dial::System, [&info])
+                .await
+                .unwrap()
+                .unwrap();
         let client: Http1<EmptyBody> = ts_http_util::http1::connect(conn).await.unwrap();
 
         for _ in 0..10 {
             let latency = measure_http_request(server, &client, true).await.unwrap();
 
-            tracing::info!(?latency, %remote);
+            tracing::info!(?latency, ?remote);
         }
     }
 }

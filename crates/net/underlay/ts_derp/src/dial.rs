@@ -3,11 +3,9 @@
 use core::net::{IpAddr, SocketAddr};
 use std::io;
 
-use tokio::{
-    io::{AsyncRead, AsyncWrite},
-    net::TcpStream,
-    task::JoinSet,
-};
+use futures::{StreamExt, stream::FuturesUnordered};
+use tokio::io::{AsyncRead, AsyncWrite};
+use ts_http_util::dial::{self, Connection, Dialer};
 use ts_tls_util::ServerName;
 
 use crate::{IpUsage, ServerConnInfo, TlsValidationConfig};
@@ -40,19 +38,19 @@ impl From<io::Error> for Error {
 /// Currently, self-signed server certs are unsupported, so servers with that configuration
 /// are filtered out of the server set.
 pub async fn dial_region_tls<'c>(
+    network: &dyn Dialer,
     servers: impl IntoIterator<Item = &'c ServerConnInfo>,
 ) -> Result<
     Option<(
         impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
         &'c ServerConnInfo,
-        SocketAddr,
+        Option<SocketAddr>,
     )>,
     Error,
 > {
-    let Some((conn, server)) = dial_region_tcp(servers).await else {
+    let Some((conn, server, remote_addr)) = dial_region_tcp(network, servers).await else {
         return Ok(None);
     };
-    let remote_addr = conn.peer_addr()?;
 
     let tls_conn = match &server.tls_validation_config {
         TlsValidationConfig::CommonName { common_name } => {
@@ -89,16 +87,17 @@ pub async fn dial_region_tls<'c>(
 
 /// Attempt to establish a TCP connection to one of the listed servers.
 ///
-/// The servers are attempted serially; both IPv4 and IPv6 connections are concurrently
-/// attempted for each server (if respectively enabled in the [`ServerConnInfo`]).
+/// Try servers in order. The dialer chooses the address family for unrestricted
+/// hostnames. Otherwise, race the enabled candidates for each server.
 ///
 /// Returns `None` if no server could be dialed, whether due to encountered errors or
 /// because they were not configured to be reachable (both ipv4/ipv6 disabled or stun_only).
 /// As a temporary measure, a self-signed TLS certificate configuration also causes server
 /// disablement, as this is unsupported.
 pub async fn dial_region_tcp<'c>(
+    network: &dyn Dialer,
     servers: impl IntoIterator<Item = &'c ServerConnInfo>,
-) -> Option<(TcpStream, &'c ServerConnInfo)> {
+) -> Option<(Connection, &'c ServerConnInfo, Option<SocketAddr>)> {
     for server in servers {
         if server.stun_only {
             tracing::trace!(%server.hostname, "server is stun only, skip");
@@ -119,14 +118,14 @@ pub async fn dial_region_tcp<'c>(
 
         // InsecureForTests is allowed through -- TLS verification is skipped in dial_region_tls.
 
-        match dial_server(server).await {
-            Ok(Some(conn)) => {
+        match dial_server(network, server).await {
+            Ok(Some((conn, remote_addr))) => {
                 tracing::trace!(
-                    remote_addr = %conn.peer_addr().unwrap_or((core::net::Ipv4Addr::UNSPECIFIED, 0).into()),
+                    ?remote_addr,
                     %server.hostname,
                     "derp tcp dial ok",
                 );
-                return Some((conn, server));
+                return Some((conn, server, remote_addr));
             }
             Ok(None) => {
                 continue;
@@ -143,64 +142,122 @@ pub async fn dial_region_tcp<'c>(
 
 /// Attempt a TCP connection to a single server.
 ///
-/// IPv4 and IPv6 connections are raced concurrently: the first one to establish wins and is
-/// used.
+/// Unrestricted names go directly to the dialer. Otherwise, race the allowed
+/// IPv4 and IPv6 candidates.
 ///
 /// Returns `None` iff the server has both IPv4 and IPv6 configured as [`IpUsage::Disable`].
-pub async fn dial_server(server: &ServerConnInfo) -> Result<Option<TcpStream>, Error> {
-    let mut js = JoinSet::new();
-
-    // TODO(npry): respect ipv6 preference. The go client just adds a flat 200ms sleep to
-    //  the ipv4 sample in this case.
-
-    js.spawn(dial_by_ipusage(
-        server.ipv4,
-        server.hostname.clone(),
-        server.https_port,
-    ));
-    js.spawn(dial_by_ipusage(
-        server.ipv6,
-        server.hostname.clone(),
-        server.https_port,
-    ));
-
-    let mut last_error = None;
-
-    while let Some(task) = js.join_next().await {
-        // A JoinError is either a cancellation (not the case by inspection) or a task panic.
-        // Hence, this unwrap just forwards the inner panic, which is the behavior we want here.
-        match task.unwrap() {
-            Ok(Some(stream)) => return Ok(Some(stream)),
-            Ok(None) => {
-                continue;
-            }
-            Err(e) => {
-                last_error = Some(e);
-                continue;
-            }
+pub async fn dial_server(
+    network: &dyn Dialer,
+    server: &ServerConnInfo,
+) -> Result<Option<(Connection, Option<SocketAddr>)>, Error> {
+    fn usage(ip: IpUsage<impl Into<IpAddr>>) -> IpUsage<IpAddr> {
+        match ip {
+            IpUsage::FixedAddr(addr) => IpUsage::FixedAddr(addr.into()),
+            IpUsage::UseDns => IpUsage::UseDns,
+            IpUsage::Disable => IpUsage::Disable,
         }
     }
 
-    if let Some(e) = last_error {
-        Err(e.into())
-    } else {
-        Ok(None)
+    if matches!(
+        (server.ipv4, server.ipv6),
+        (IpUsage::UseDns, IpUsage::UseDns)
+    ) {
+        return Ok(Some(
+            dial::connect(network, &server.hostname, server.https_port, None).await?,
+        ));
+    }
+    let mut attempts = FuturesUnordered::new();
+    for (usage, ipv4) in [(usage(server.ipv4), true), (usage(server.ipv6), false)] {
+        if matches!(usage, IpUsage::Disable) {
+            continue;
+        }
+        attempts.push(async move {
+            let port = server.https_port;
+            if let IpUsage::FixedAddr(ip) = usage {
+                let addr = SocketAddr::new(ip, port);
+                return network.dial(addr).await.map(|io| (io, Some(addr)));
+            }
+            dial::connect(network, &server.hostname, port, Some(ipv4)).await
+        });
+    }
+    let mut last_error = None;
+    while let Some(result) = attempts.next().await {
+        match result {
+            Ok(conn) => return Ok(Some(conn)),
+            Err(e) => {
+                tracing::debug!(error = %e, %server.hostname, "skipping unavailable DERP candidate");
+                last_error = Some(e);
+            }
+        }
+    }
+    match last_error {
+        Some(e) => Err(e.into()),
+        None => Ok(None),
     }
 }
 
-#[tracing::instrument(skip_all, level = "trace")]
-async fn dial_by_ipusage(
-    ip: IpUsage<impl Into<IpAddr>>,
-    hostname: String,
-    port: u16,
-) -> io::Result<Option<TcpStream>> {
-    match ip {
-        IpUsage::Disable => Ok(None),
-        IpUsage::FixedAddr(ip) => {
-            let ip = ip.into();
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
-            TcpStream::connect((ip, port)).await.map(Some)
+    use futures::future::BoxFuture;
+
+    use super::*;
+
+    #[derive(Default)]
+    struct Network(AtomicUsize);
+
+    impl Dialer for Network {
+        fn dial_host<'a>(
+            &'a self,
+            host: &'a str,
+            port: u16,
+        ) -> BoxFuture<'a, io::Result<(Connection, Option<SocketAddr>)>> {
+            assert_eq!((host, port), ("relay.invalid", 8443));
+            Box::pin(async { Ok((Box::new(tokio::io::duplex(64).0) as Connection, None)) })
         }
-        IpUsage::UseDns => TcpStream::connect((hostname, port)).await.map(Some),
+        fn resolve<'a>(&'a self, host: &'a str) -> BoxFuture<'a, io::Result<Vec<IpAddr>>> {
+            assert_eq!(host, "relay.invalid");
+            self.0.fetch_add(1, Ordering::Relaxed);
+            Box::pin(async {
+                Ok(vec![
+                    IpAddr::from([0u16; 8]),
+                    [192, 0, 2, 1].into(),
+                    [192, 0, 2, 2].into(),
+                ])
+            })
+        }
+        fn dial(&self, addr: SocketAddr) -> BoxFuture<'_, io::Result<Connection>> {
+            assert!(addr.is_ipv4());
+            Box::pin(async move {
+                if addr.ip() == IpAddr::from([192, 0, 2, 1]) {
+                    return Err(io::ErrorKind::ConnectionRefused.into());
+                }
+                Ok(Box::new(tokio::io::duplex(64).0) as Connection)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn relay_respects_disabled_family_and_fixed_address() {
+        let network = Network::default();
+        let mut server =
+            ServerConnInfo::default_from_url(&"https://relay.invalid:8443".parse().unwrap())
+                .unwrap();
+        let (_, _, addr) = dial_region_tcp(&network, [&server]).await.unwrap();
+        assert_eq!(addr, None);
+        server.ipv6 = IpUsage::Disable;
+        let (_, _, addr) = dial_region_tcp(&network, [&server]).await.unwrap();
+        assert_eq!(addr, Some(([192, 0, 2, 2], 8443).into()));
+        server.ipv4 = IpUsage::FixedAddr([192, 0, 2, 3].into());
+        let (_, _, addr) = dial_region_tcp(&network, [&server]).await.unwrap();
+        assert_eq!(addr, Some(([192, 0, 2, 3], 8443).into()));
+        assert_eq!(network.0.load(Ordering::Relaxed), 1);
+        let url = server.https_url("/derp").unwrap();
+        let request = ts_http_util::make_upgrade_req(&url, "DERP", []).unwrap();
+        assert_eq!(request.headers()["host"], "relay.invalid:8443");
+        assert_eq!(request.uri().path(), "/derp");
+        server.ipv4 = IpUsage::Disable;
+        assert!(dial_region_tcp(&network, [&server]).await.is_none());
     }
 }

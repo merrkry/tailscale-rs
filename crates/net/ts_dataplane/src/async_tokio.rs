@@ -374,7 +374,7 @@ async fn write_to_overlay(slf: &CoreState, packets: HashMap<OverlayTransportId, 
     for (id, packets) in packets {
         if let Some(queue) = slf.overlay_transports.get(&id) {
             tracing::trace!(overlay_id = ?id, n_packets = packets.len(), "overlay packets");
-            queue.send(packets).unwrap();
+            drop(queue.send(packets));
         }
     }
 }
@@ -384,7 +384,7 @@ async fn write_to_underlay(slf: &CoreState, packets: underlay_router::outbound::
         tracing::trace!(underlay_id = ?tid, ?endpoint, n_packets = packets.len(), "underlay data packets");
 
         if let Some(queue) = slf.underlay_transports.get(&tid) {
-            queue.send((endpoint, packets)).unwrap();
+            drop(queue.send((endpoint, packets)));
         }
     }
 }

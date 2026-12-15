@@ -89,24 +89,30 @@ where
 }
 
 /// Establish an HTTP/2 connection to the server at the given `url` over plaintext TCP.
-pub async fn connect_tcp<B>(url: &url::Url) -> Result<Http2<B>, Error>
+pub async fn connect_tcp<B>(
+    network: &dyn crate::dial::Dialer,
+    url: &url::Url,
+) -> Result<Http2<B>, Error>
 where
     B: Body + Send + Unpin + 'static,
     B::Data: Send,
     B::Error: core::error::Error + Send + Sync + 'static,
 {
-    let conn = crate::dial_tcp(url).await?;
+    let conn = crate::dial_tcp(network, url).await?;
     connect(conn).await
 }
 
 /// Establish an HTTP/2 connection to the server at the given `url` over encrypted TLS.
-pub async fn connect_tls<B>(url: &url::Url) -> Result<Http2<B>, Error>
+pub async fn connect_tls<B>(
+    network: &dyn crate::dial::Dialer,
+    url: &url::Url,
+) -> Result<Http2<B>, Error>
 where
     B: Body + Send + Unpin + 'static,
     B::Data: Send,
     B::Error: core::error::Error + Send + Sync + 'static,
 {
-    let conn = crate::dial_tls(url, [b"h2".to_vec()]).await?;
+    let conn = crate::dial_tls(network, url, [b"h2".to_vec()]).await?;
     connect(conn).await
 }
 
@@ -127,7 +133,9 @@ mod tests {
         }
 
         let url: url::Url = "https://controlplane.tailscale.com/key".parse().unwrap();
-        let client = connect_tls::<Empty<Bytes>>(&url).await.unwrap();
+        let client = connect_tls::<Empty<Bytes>>(&crate::dial::System, &url)
+            .await
+            .unwrap();
 
         let resp = client.get(&url, []).await.unwrap();
         tracing::info!("{:?}", resp);

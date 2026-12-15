@@ -202,11 +202,18 @@ impl Device {
         );
 
         let keys = (&config.key_state).into();
-        let rt = ts_runtime::Runtime::spawn(ts_runtime::Config {
-            control_config: config.into(),
-            auth_key,
-            keys,
-        });
+        let network = ts_runtime::network::Network::system()
+            .await
+            .map_err(|_| Error::Internal(InternalErrorKind::InvalidSocketState))?;
+        let rt = ts_runtime::Runtime::spawn((
+            ts_runtime::Config {
+                control_config: config.into(),
+                auth_key,
+                keys,
+            },
+            network,
+            ts_runtime::network::Netstack::Smoltcp,
+        ));
 
         rt.wait_for_startup_result()
             .await

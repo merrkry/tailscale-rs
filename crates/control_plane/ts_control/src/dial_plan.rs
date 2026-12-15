@@ -5,7 +5,7 @@ use ts_control_serde::{ControlDialPlan, ControlIpCandidate};
 /// A plan to connect to the control plane, supplied as part of a netmap update.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum DialPlan {
-    /// Use system DNS to resolve the control plane's IP address.
+    /// Use the configured resolver to resolve the control plane's IP address.
     #[default]
     UseDns,
 
