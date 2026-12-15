@@ -35,3 +35,10 @@ Direct paths expire when probes go unanswered, allowing DERP fallback and
 later recovery. A node can probe known peer endpoints before it has any local
 addresses to advertise. Linux interface discovery runs netlink dumps in sequence
 on each socket. Node shutdown releases the transports even during control startup.
+
+## Continuous integration
+
+Pushes and pull requests to `plumbd` run the networking checks on a GitHub-hosted
+Linux runner. The tests cover the built-in stack and the runtime with default
+features disabled. They require no tailnet credentials. The upstream workflows
+use organization-specific runners and are disabled in this fork.
